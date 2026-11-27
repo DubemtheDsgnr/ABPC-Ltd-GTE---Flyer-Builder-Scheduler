@@ -20,9 +20,6 @@ function load() {
   state.collections.flyerSettings = state.collections.flyerSettings || {};
   state.sessions = state.sessions || {};
   state.otps = state.otps || {};
-  state.totp = state.totp || {};          // email -> { secret, enrolledAt, lastStep }
-  state.totpPending = state.totpPending || {}; // email -> { secret, expires }
-  state.fails = state.fails || {};        // email -> { count, until }
   return state;
 }
 

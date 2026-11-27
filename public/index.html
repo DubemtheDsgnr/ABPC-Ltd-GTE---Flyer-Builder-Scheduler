@@ -663,62 +663,41 @@
     <div class="login-card">
       <span class="login-card__badge">ABPC LTD / GTE</span>
 
-      <div id="login-stage-signin">
+      <div id="login-stage-email">
         <h1>Sign in to the flyer scheduler</h1>
-        <p class="sub">Enter your email and the 6 digit code from Google Authenticator.</p>
+        <p class="sub">Enter your email to get a 6 digit sign in code.</p>
         <div class="field">
           <label for="login-email">Email address</label>
           <input type="email" id="login-email" placeholder="you@example.com" autocomplete="email">
         </div>
-        <div class="field">
-          <label for="login-otp">Authenticator code</label>
-          <input type="text" id="login-otp" inputmode="numeric" maxlength="7" placeholder="123 456" autocomplete="one-time-code">
-        </div>
-        <button class="btn" id="btn-signin" type="button">Sign in</button>
-        <div class="login-card__error" id="login-error"></div>
-        <div class="login-footer-row">
-          <button class="btn link" id="btn-goto-setup" type="button">First time here? Set up Google Authenticator</button>
-        </div>
+        <button class="btn" id="btn-send-code" type="button">Get code</button>
+        <div class="login-card__error" id="login-email-error"></div>
       </div>
 
-      <div id="login-stage-setup" style="display:none;">
-        <h1>Set up Google Authenticator</h1>
-        <p class="sub">Install Google Authenticator on your phone, then enter your email and the setup key from your administrator.</p>
-        <div class="field">
-          <label for="setup-email">Email address</label>
-          <input type="email" id="setup-email" placeholder="you@example.com" autocomplete="email">
-        </div>
-        <div class="field">
-          <label for="setup-key">Setup key</label>
-          <input type="text" id="setup-key" placeholder="From your administrator" autocomplete="off">
-        </div>
-        <button class="btn" id="btn-setup-start" type="button">Continue</button>
-        <div class="login-card__error" id="setup-error"></div>
-        <div class="login-footer-row">
-          <button class="btn link" id="btn-back-signin" type="button">Back to sign in</button>
-        </div>
-      </div>
+      <div id="login-stage-otp" style="display:none;">
+        <h1>Enter your code</h1>
+        <p class="sub">Your sign in code for <strong id="login-email-echo"></strong> is below.</p>
 
-      <div id="login-stage-scan" style="display:none;">
-        <h1>Scan this QR code</h1>
-        <p class="sub">In Google Authenticator tap <strong>+</strong>, then <strong>Scan a QR code</strong>. Then type the 6 digit code it shows.</p>
-        <div style="display:flex;justify-content:center;margin:6px 0 10px;"><img id="setup-qr" alt="QR code for Google Authenticator" width="200" height="200" style="border:1px solid #e3e7e5;border-radius:10px;"></div>
-        <p class="sub" style="font-size:12px;text-align:center;margin-bottom:16px;">Can't scan? Choose <strong>Enter a setup key</strong> in the app and type:<br><code id="setup-secret" style="font-size:13px;font-weight:700;letter-spacing:.04em;color:#0f5a35;word-break:break-all;"></code></p>
-        <div class="field">
-          <label for="setup-code">Code from the app</label>
-          <input type="text" id="setup-code" inputmode="numeric" maxlength="7" placeholder="123 456" autocomplete="one-time-code">
+        <div class="otp-demo-box">
+          Demo sign in: your code is shown here instead of being emailed.
+          <strong id="otp-demo-code">000000</strong>
         </div>
-        <button class="btn" id="btn-setup-confirm" type="button">Confirm &amp; sign in</button>
-        <div class="login-card__error" id="scan-error"></div>
+
+        <div class="field">
+          <label for="login-otp">6-digit code</label>
+          <input type="text" id="login-otp" inputmode="numeric" maxlength="6" placeholder="••••••" autocomplete="one-time-code">
+        </div>
+        <button class="btn" id="btn-verify-code" type="button">Verify &amp; continue</button>
+        <div class="login-card__error" id="login-otp-error"></div>
         <div class="login-footer-row">
-          <button class="btn link" id="btn-scan-back" type="button">Start again</button>
+          <button class="btn link" id="btn-resend-code" type="button">New code</button>
+          <button class="btn link" id="btn-change-email" type="button">Use a different email</button>
         </div>
       </div>
     </div>
   </div>
 
-  
-<div id="app-screen" style="display:none;">
+  <div id="app-screen" style="display:none;">
   <div class="d-app">
     <aside class="d-side">
       <div class="d-brand">
@@ -990,80 +969,87 @@
 (function () {
   var loginScreen = document.getElementById('login-screen');
   var appScreen = document.getElementById('app-screen');
-  var stages = { signin: 'login-stage-signin', setup: 'login-stage-setup', scan: 'login-stage-scan' };
-  var $ = function (id) { return document.getElementById(id); };
-  var setupEmail = null;
+  var stageEmail = document.getElementById('login-stage-email');
+  var stageOtp = document.getElementById('login-stage-otp');
+  var emailInput = document.getElementById('login-email');
+  var emailError = document.getElementById('login-email-error');
+  var emailEcho = document.getElementById('login-email-echo');
+  var otpInput = document.getElementById('login-otp');
+  var otpError = document.getElementById('login-otp-error');
+  var sessionEmailLabel = document.getElementById('session-email-label');
+  var sendBtn = document.getElementById('btn-send-code');
+  var verifyBtn = document.getElementById('btn-verify-code');
+  var pendingEmail = null;
 
   function showApp(email) {
     loginScreen.style.display = 'none';
     appScreen.style.display = 'block';
-    var l = $('session-email-label'); if (l) l.textContent = email || '';
+    sessionEmailLabel.textContent = email || '';
     window.dispatchEvent(new Event('resize'));
   }
-  function stage(name) {
-    Object.keys(stages).forEach(function (k) { $(stages[k]).style.display = k === name ? 'block' : 'none'; });
-    ['login-error', 'setup-error', 'scan-error'].forEach(function (id) { $(id).textContent = ''; });
+  function showLogin() {
+    appScreen.style.display = 'none';
+    loginScreen.style.display = 'flex';
+    stageOtp.style.display = 'none';
+    stageEmail.style.display = 'block';
   }
-  function showLogin() { appScreen.style.display = 'none'; loginScreen.style.display = 'flex'; stage('signin'); }
   async function post(url, body) {
     var r = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
     var j = {}; try { j = await r.json(); } catch (e) {}
     if (!r.ok) throw new Error(j.error || 'Something went wrong. Please try again.');
     return j;
   }
-  var digits = function (v) { return String(v || '').replace(/\D/g, ''); };
-  var validEmail = function (v) { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v); };
-  function busy(btn, on) { btn.disabled = on; }
+  function showDemoCode(r) {
+    var box = document.querySelector('.otp-demo-box');
+    if (r && r.demoCode) { document.getElementById('otp-demo-code').textContent = r.demoCode; if (box) box.style.display = ''; }
+    else if (box) box.style.display = 'none';
+  }
+  async function requestCode() {
+    var email = emailInput.value.trim();
+    emailError.textContent = '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { emailError.textContent = 'Enter a valid email address.'; return false; }
+    sendBtn.disabled = true;
+    try {
+      var r = await post('/api/auth/request', { email: email });
+      pendingEmail = email;
+      showDemoCode(r);
+      emailEcho.textContent = email;
+      otpInput.value = ''; otpError.textContent = '';
+      stageEmail.style.display = 'none'; stageOtp.style.display = 'block';
+      otpInput.focus();
+      return true;
+    } catch (e) { emailError.textContent = e.message; return false; }
+    finally { sendBtn.disabled = false; }
+  }
 
   if (window.__RENDER_MODE) { showApp(''); return; }
 
-  $('btn-signin').addEventListener('click', async function () {
-    var email = $('login-email').value.trim(), code = digits($('login-otp').value), err = $('login-error');
-    err.textContent = '';
-    if (!validEmail(email)) { err.textContent = 'Enter a valid email address.'; return; }
-    if (code.length !== 6) { err.textContent = 'Enter the 6 digit code from Google Authenticator.'; return; }
-    busy(this, true);
-    try { await post('/api/auth/totp/login', { email: email, code: code }); location.reload(); }
-    catch (e) { err.textContent = e.message; $('login-otp').value = ''; busy(this, false); }
+  sendBtn.addEventListener('click', requestCode);
+  document.getElementById('btn-resend-code').addEventListener('click', async function () {
+    if (!pendingEmail) return;
+    try { var r = await post('/api/auth/request', { email: pendingEmail }); showDemoCode(r); otpError.textContent = r && r.demoCode ? 'Here is a new code.' : 'A new code is on its way.'; }
+    catch (e) { otpError.textContent = e.message; }
   });
-  $('btn-goto-setup').addEventListener('click', function () { $('setup-email').value = $('login-email').value; stage('setup'); });
-  $('btn-back-signin').addEventListener('click', function () { stage('signin'); });
-  $('btn-scan-back').addEventListener('click', function () { stage('setup'); });
-
-  $('btn-setup-start').addEventListener('click', async function () {
-    var email = $('setup-email').value.trim(), key = $('setup-key').value.trim(), err = $('setup-error');
-    err.textContent = '';
-    if (!validEmail(email)) { err.textContent = 'Enter a valid email address.'; return; }
-    if (!key) { err.textContent = 'Enter the setup key.'; return; }
-    busy(this, true);
-    try {
-      var r = await post('/api/auth/totp/setup/start', { email: email, setupKey: key });
-      setupEmail = email;
-      $('setup-qr').src = r.qr; $('setup-secret').textContent = r.secret; $('setup-code').value = '';
-      stage('scan'); $('setup-code').focus();
-    } catch (e) { err.textContent = e.message; }
-    finally { busy(this, false); }
+  document.getElementById('btn-change-email').addEventListener('click', function () {
+    pendingEmail = null; stageOtp.style.display = 'none'; stageEmail.style.display = 'block'; emailInput.focus();
   });
-  $('btn-setup-confirm').addEventListener('click', async function () {
-    var code = digits($('setup-code').value), err = $('scan-error');
-    err.textContent = '';
-    if (code.length !== 6) { err.textContent = 'Enter the 6 digit code from the app.'; return; }
-    busy(this, true);
-    try { await post('/api/auth/totp/setup/confirm', { email: setupEmail, code: code }); location.reload(); }
-    catch (e) { err.textContent = e.message; busy(this, false); }
+  verifyBtn.addEventListener('click', async function () {
+    if (!pendingEmail) return;
+    otpError.textContent = '';
+    verifyBtn.disabled = true;
+    try { await post('/api/auth/verify', { email: pendingEmail, code: otpInput.value.trim() }); location.reload(); }
+    catch (e) { otpError.textContent = e.message; verifyBtn.disabled = false; }
   });
-  $('btn-logout').addEventListener('click', async function () {
+  document.getElementById('btn-logout').addEventListener('click', async function () {
     try { await post('/api/auth/logout', {}); } catch (e) {}
     location.reload();
   });
-  [['login-otp', 'btn-signin'], ['login-email', 'btn-signin'], ['setup-key', 'btn-setup-start'], ['setup-code', 'btn-setup-confirm']].forEach(function (p) {
-    $(p[0]).addEventListener('keydown', function (e) { if (e.key === 'Enter') $(p[1]).click(); });
-  });
+  emailInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') sendBtn.click(); });
+  otpInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') verifyBtn.click(); });
 
   window.__authReady.then(function (email) { if (email) showApp(email); else showLogin(); });
 })();
 </script>
-
 
 <script>
 (function () {
