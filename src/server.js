@@ -4,6 +4,8 @@ const express = require('express');
 const cookieParser = require('cookie-parser');
 const store = require('./store');
 const { sendLoginCode } = require('./email');
+const totp = require('./totp');
+const QRCode = require('qrcode');
 const scheduler = require('./scheduler');
 
 const PORT = process.env.PORT || 3000;
@@ -56,6 +58,7 @@ app.get('/api/me', (req, res) => {
 });
 
 app.post('/api/auth/request', async (req, res) => {
+  if (process.env.EMAIL_LOGIN !== '1') return res.status(404).json({ error: 'Email codes are turned off. Use Google Authenticator.' });
   const email = String((req.body && req.body.email) || '').trim().toLowerCase();
   if (!isEmail(email)) return res.status(400).json({ error: 'Enter a valid email address.' });
   const s = store.load();
@@ -78,6 +81,7 @@ app.post('/api/auth/request', async (req, res) => {
 });
 
 app.post('/api/auth/verify', (req, res) => {
+  if (process.env.EMAIL_LOGIN !== '1') return res.status(404).json({ error: 'Email codes are turned off. Use Google Authenticator.' });
   const email = String((req.body && req.body.email) || '').trim().toLowerCase();
   const code = String((req.body && req.body.code) || '').trim();
   const s = store.load();
@@ -94,6 +98,87 @@ app.post('/api/auth/verify', (req, res) => {
   res.cookie('fs_session', token, {
     httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: SESSION_DAYS * 864e5, path: '/',
   });
+  res.json({ email });
+});
+
+// ---------- Google Authenticator ----------
+const ISSUER = process.env.AUTH_ISSUER || 'ABPC Flyer Scheduler';
+const resetList = () => (process.env.RESET_AUTHENTICATOR || '').split(/[,;\s]+/).map((e) => e.trim().toLowerCase()).filter(Boolean);
+
+function startSession(req, res, email) {
+  const s = store.load();
+  const token = crypto.randomBytes(32).toString('hex');
+  s.sessions[hash(token)] = { email, expires: Date.now() + SESSION_DAYS * 864e5 };
+  for (const [k, v] of Object.entries(s.sessions)) if (v.expires < Date.now()) delete s.sessions[k];
+  store.save();
+  res.cookie('fs_session', token, { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: SESSION_DAYS * 864e5, path: '/' });
+}
+// 5 wrong codes locks that email for 10 minutes.
+function locked(email) {
+  const f = store.load().fails[email];
+  return f && f.until && f.until > Date.now();
+}
+function recordFail(email) {
+  const s = store.load();
+  const f = s.fails[email] && s.fails[email].until > Date.now() - 600000 ? s.fails[email] : { count: 0 };
+  f.count += 1;
+  f.until = f.count >= 5 ? Date.now() + 10 * 60 * 1000 : Date.now();
+  s.fails[email] = f; store.save();
+}
+function clearFails(email) { const s = store.load(); delete s.fails[email]; store.save(); }
+const LOCK_MSG = 'Too many wrong codes. Wait 10 minutes and try again.';
+
+app.post('/api/auth/totp/login', (req, res) => {
+  const email = String((req.body && req.body.email) || '').trim().toLowerCase();
+  const code = String((req.body && req.body.code) || '');
+  if (locked(email)) return res.status(429).json({ error: LOCK_MSG });
+  const s = store.load();
+  const rec = s.totp[email];
+  const step = rec && allowed().includes(email) ? totp.verify(rec.secret, code, rec.lastStep || -1) : -1;
+  if (step < 0) { recordFail(email); return res.status(400).json({ error: 'Incorrect email or code. Check the code in Google Authenticator and try again.' }); }
+  rec.lastStep = step; store.save();
+  clearFails(email);
+  startSession(req, res, email);
+  res.json({ email });
+});
+
+app.post('/api/auth/totp/setup/start', async (req, res) => {
+  const email = String((req.body && req.body.email) || '').trim().toLowerCase();
+  const key = String((req.body && req.body.setupKey) || '');
+  const expected = process.env.SETUP_KEY || '';
+  if (locked(email)) return res.status(429).json({ error: LOCK_MSG });
+  const keyOk = expected.length >= 8 && key.length === expected.length &&
+    crypto.timingSafeEqual(Buffer.from(key), Buffer.from(expected));
+  if (!keyOk || !allowed().includes(email)) {
+    recordFail(email);
+    return res.status(400).json({ error: expected ? 'That email or setup key is not right.' : 'Setup is turned off: SETUP_KEY is not set on the server.' });
+  }
+  const s = store.load();
+  if (s.totp[email] && !resetList().includes(email)) {
+    return res.status(409).json({ error: 'This email already has Google Authenticator set up. Sign in with the code from the app, or ask the admin to reset it.' });
+  }
+  const secret = totp.newSecret();
+  s.totpPending[email] = { secret, expires: Date.now() + 15 * 60 * 1000 };
+  store.save();
+  const url = totp.otpauthUrl(secret, email, ISSUER);
+  const qr = await QRCode.toDataURL(url, { margin: 1, width: 240, color: { dark: '#0f5a35', light: '#ffffff' } });
+  res.json({ qr, secret: secret.replace(/(.{4})/g, '$1 ').trim(), issuer: ISSUER });
+});
+
+app.post('/api/auth/totp/setup/confirm', (req, res) => {
+  const email = String((req.body && req.body.email) || '').trim().toLowerCase();
+  const code = String((req.body && req.body.code) || '');
+  if (locked(email)) return res.status(429).json({ error: LOCK_MSG });
+  const s = store.load();
+  const p = s.totpPending[email];
+  if (!p || p.expires < Date.now()) return res.status(400).json({ error: 'Setup expired. Start again.' });
+  const step = totp.verify(p.secret, code);
+  if (step < 0) { recordFail(email); return res.status(400).json({ error: 'That code does not match. Make sure you scanned this QR code, then enter the newest code.' }); }
+  s.totp[email] = { secret: p.secret, enrolledAt: Date.now(), lastStep: step };
+  delete s.totpPending[email];
+  store.save();
+  clearFails(email);
+  startSession(req, res, email);
   res.json({ email });
 });
 
@@ -150,6 +235,7 @@ app.listen(PORT, () => {
   store.load();
   console.log(`Flyer scheduler listening on port ${PORT}. Data in ${store.DATA_DIR}.`);
   if (!allowed().length) console.warn('WARNING: ALLOWED_EMAILS is empty, so nobody can sign in.');
+  if (!process.env.SETUP_KEY) console.warn('WARNING: SETUP_KEY is not set, so nobody can set up Google Authenticator.');
   if (!process.env.RESEND_API_KEY && !process.env.GMAIL_USER && !process.env.SMTP_URL) console.warn('WARNING: no email settings (RESEND_API_KEY or GMAIL_USER + GMAIL_APP_PASSWORD), so no email can be sent.');
   console.log('Email via ' + (process.env.RESEND_API_KEY ? 'Resend' : process.env.SMTP_URL ? 'custom SMTP' : 'Gmail SMTP'));
   scheduler.start();
